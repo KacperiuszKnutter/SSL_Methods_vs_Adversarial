@@ -293,7 +293,13 @@ class CompressionRunner:
 
         teacher = teacher.to(self.device)
 
-        # student: empty ResNet18
+        student_wrapper = self.build_student_wrapper()
+
+        return teacher, student_wrapper
+
+    def build_student_wrapper(self):
+        # student: empty ResNet18 (same architecture for every KD ablation variant,
+        # also for the CE-only control which does not need a teacher at all)
         student = models.resnet18(weights=None)
         student.fc = nn.Linear(512, self.num_classes)
         student = student.to(self.device)
@@ -306,9 +312,7 @@ class CompressionRunner:
             FeatureProjector(in_c, out_c).to(self.device)
             for in_c, out_c in zip(student_channels, teacher_channels)
         ]
-        student_wrapper = StudentWrapper(student, proj_layers).to(self.device)
-
-        return teacher, student_wrapper
+        return StudentWrapper(student, proj_layers).to(self.device)
 
     def extract_teacher_features(self, model, x, layers=[1, 2, 3, 4]):
         """
@@ -393,7 +397,12 @@ class CompressionRunner:
 
     # this fine tuning required only when the base network was pretrained on ImageNet1K and its output layer needs to match
     # to the final dataset
-    def train_teacher(self, teacher, train_loader, eval_loader, epochs, tag, lr=1e-3, save_path="./project/models_out/checkpoints/mine/mineteacher.pth"):
+    def train_teacher(self, teacher, train_loader, eval_loader, epochs, tag, lr=1e-3, save_path="./project/models_out/checkpoints/mine/mineteacher.pth",
+                      update_bn=True):
+        # update_bn=True  (original behaviour): teacher.train() while the head is trained -> the BatchNorm running
+        #                 statistics of the FROZEN encoder are re-estimated on the training data (CIFAR-10)
+        # update_bn=False: teacher.eval() -> the encoder keeps its original (ImageNet) BN statistics; only the
+        #                 linear head learns (the head has no BN / dropout, so eval mode does not affect it)
         if os.path.exists(save_path):
             self._log_and_print(f"[{tag}] Model already trained. Loading from {save_path}")
             teacher.load_state_dict(torch.load(save_path))
@@ -412,7 +421,10 @@ class CompressionRunner:
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
         for epoch in range(epochs):
-            teacher.train()
+            if update_bn:
+                teacher.train()
+            else:
+                teacher.eval()
             for inputs, labels in train_loader:
                 inputs, labels = inputs.to(self.device), labels.to(self.device)
 
@@ -441,38 +453,58 @@ class CompressionRunner:
         Combine soft and hard targets using KL divergence and cross-entropy
         T = temperature, alpha = weighting between soft and hard losses
         """
-
+        hard_loss = F.cross_entropy(student_logits, targets)
+        if alpha == 0.0:
+            return hard_loss
         # soft target loss (teacher softmax vs student softmax)
         soft_targets = F.kl_div(
             F.log_softmax(student_logits / T, dim=1),
             F.softmax(teacher_logits / T, dim=1),
             reduction='batchmean'
         ) * (T * T)
-
-        # hard label loss
-        hard_loss = F.cross_entropy(student_logits, targets)
         return alpha * soft_targets + (1 - alpha) * hard_loss
 
-    def student_training_step(self, inputs, labels, teacher, student_wrapper, optimizer, device):
+    def student_training_step(self, inputs, labels, teacher, student_wrapper, optimizer, device,
+                              alpha=0.7, feat_weight=0.1, use_logit_loss=True):
         """
         Perform a single training step for the student model using knowledge distillation.
+
+        Loss = alpha * KD + (1 - alpha) * CE + feat_weight * FeatureMSE
+        Defaults (alpha=0.7, feat_weight=0.1) reproduce the original distillation recipe.
+        alpha=0, feat_weight=0 -> CE only (control model, teacher is not used at all).
+        use_logit_loss=False -> Feature MSE only (no KD, no CE): label-free distillation
+        of the frozen SSL encoder (the teacher head and the labels are not used).
         """
 
         inputs, labels = inputs.to(device), labels.to(device)
 
-        # extract teacher logits and intermediate features
-        with torch.no_grad():
-            teacher_logits, teacher_feats = self.extract_teacher_features(teacher, inputs)
+        if not use_logit_loss and feat_weight <= 0.0:
+            raise ValueError("use_logit_loss=False requires feat_weight > 0 (otherwise the loss is empty).")
+
+        needs_teacher = (use_logit_loss and alpha > 0.0) or feat_weight > 0.0
+        if needs_teacher and teacher is None:
+            raise ValueError("Teacher is required when alpha > 0 or feat_weight > 0.")
+
+        # extract teacher logits and intermediate features (skipped for the CE-only control)
+        teacher_logits, teacher_feats = None, None
+        if needs_teacher:
+            with torch.no_grad():
+                teacher_logits, teacher_feats = self.extract_teacher_features(teacher, inputs)
 
         # extract student logits and intermediate features
         student_logits, student_feats = student_wrapper(inputs)
-        projected_feats = student_wrapper.project_features(student_feats, [t.shape for t in teacher_feats])
+
+        # calculate loss from output distribution (KD + CE)
+        if use_logit_loss:
+            loss = self.distillation_loss(student_logits, teacher_logits, labels, alpha=alpha)
+        else:
+            loss = 0.0
 
         # calculate loss from features difference
-        feat_loss = sum(F.mse_loss(p, t.detach()) for p, t in zip(projected_feats, teacher_feats))
-
-        # calculate loss from output distribution, and include feature loss
-        loss = self.distillation_loss(student_logits, teacher_logits, labels) + 0.1 * feat_loss
+        if feat_weight > 0.0:
+            projected_feats = student_wrapper.project_features(student_feats, [t.shape for t in teacher_feats])
+            feat_loss = sum(F.mse_loss(p, t.detach()) for p, t in zip(projected_feats, teacher_feats))
+            loss = loss + feat_weight * feat_loss
 
         # optimize with loss
         optimizer.zero_grad()
@@ -481,16 +513,29 @@ class CompressionRunner:
 
         return loss.item()
 
-    def train_student(self, teacher, student_wrapper, dataloader,val_loader, epochs, save_path="./project/models_out/checkpoints/mine/student_distilled.pth"):
+    def train_student(self, teacher, student_wrapper, dataloader,val_loader, epochs, save_path="./project/models_out/checkpoints/mine/student_distilled.pth",
+                      alpha=0.7, feat_weight=0.1, max_batches=None, plot_path=None,
+                      use_logit_loss=True, select_best=True):
         """
         Trains a student model using knowledge distillation from a teacher model.
+        alpha / feat_weight / use_logit_loss - loss setup (see student_training_step), defaults = original recipe
+        max_batches - limit of training batches per epoch (only for quick smoke tests)
+        plot_path - custom path for the training-history plot (None = original file name)
+        select_best - True: keep the epoch with the best Val Acc (original behaviour);
+                      False: keep the last epoch (label-free runs: the student head is not trained,
+                      so Val Acc of the head is meaningless and must not drive model selection)
         """
+
+        save_dir = os.path.dirname(save_path)
+        if save_dir:
+            os.makedirs(save_dir, exist_ok=True)
 
         # setup optimizer
         optimizer = torch.optim.Adam(student_wrapper.parameters(), lr=1e-3)
 
         # train the student using the teacher's output as soft targets
-        teacher.eval()
+        if teacher is not None:
+            teacher.eval()
 
         best_val_acc = 0.0
 
@@ -503,35 +548,50 @@ class CompressionRunner:
         for epoch in range(epochs):
             student_wrapper.train()
             running_loss = 0
+            num_batches = 0
             for inputs, labels in dataloader:
-                loss = self.student_training_step(inputs, labels, teacher, student_wrapper, optimizer, self.device)
+                if max_batches is not None and num_batches >= max_batches:
+                    break
+                loss = self.student_training_step(inputs, labels, teacher, student_wrapper, optimizer, self.device,
+                                                  alpha=alpha, feat_weight=feat_weight,
+                                                  use_logit_loss=use_logit_loss)
                 running_loss += loss
+                num_batches += 1
 
-            avg_loss = running_loss / len(dataloader)
+            avg_loss = running_loss / max(num_batches, 1)
             val_acc = self.evaluate_accuracy(student_wrapper.model, val_loader)
 
             # add it to the tables
             history_loss.append(avg_loss)
             history_acc.append(val_acc * 100)
             print(
-                f"[(Training student)\tEpoch {epoch + 1}] Loss = {running_loss / len(dataloader):.4f} | Val Acc = {val_acc * 100:.2f}%")
+                f"[(Training student)\tEpoch {epoch + 1}] Loss = {avg_loss:.4f} | Val Acc = {val_acc * 100:.2f}%")
             scheduler.step(avg_loss)
 
             # save best checkpoint
-            if val_acc > best_val_acc:
-                best_val_acc = val_acc
+            if select_best:
+                if val_acc > best_val_acc:
+                    best_val_acc = val_acc
+                    torch.save(student_wrapper.state_dict(), save_path)
+                    print("New best model saved.")
+            else:
+                # label-free selection: always keep the latest epoch
+                best_val_acc = max(best_val_acc, val_acc)
                 torch.save(student_wrapper.state_dict(), save_path)
-                print("New best model saved.")
 
-        # load best checkpoint
+        # load best checkpoint (or the last one when select_best=False)
         student_wrapper.load_state_dict(torch.load(save_path))
         student = student_wrapper.model
 
-        self._plot_distillation_history(history_loss, history_acc)
+        # keep the history so external scripts (e.g. KD ablation) can save it
+        self.last_history = {"loss": history_loss, "val_acc": history_acc, "best_val_acc": best_val_acc * 100,
+                             "selection": "best_val_acc" if select_best else "last_epoch"}
+
+        self._plot_distillation_history(history_loss, history_acc, filepath=plot_path)
 
         return student
 
-    def _plot_distillation_history(self, losses, accuracies):
+    def _plot_distillation_history(self, losses, accuracies, filepath=None):
         plt.figure(figsize=(12, 5))
         sns.set_style("whitegrid")
 
@@ -552,8 +612,13 @@ class CompressionRunner:
         plt.legend()
 
         plt.tight_layout()
-        filename = f"{self.config.get('method', 'model')}_{self.config.get('dataset', 'dataset')}_distillation_history.png"
-        filepath = self.figures_dir / filename
+        if filepath is None:
+            filename = f"{self.config.get('method', 'model')}_{self.config.get('dataset', 'dataset')}_distillation_history.png"
+            filepath = self.figures_dir / filename
+        else:
+            filepath = Path(filepath)
+            filepath.parent.mkdir(parents=True, exist_ok=True)
+            filename = filepath.name
         plt.savefig(filepath, dpi=300)
         plt.close()
         self._log_and_print(f"[Visualisation] Distillation history plot saved as: {filename}")

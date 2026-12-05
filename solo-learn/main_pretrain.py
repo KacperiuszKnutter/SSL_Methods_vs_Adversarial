@@ -150,6 +150,23 @@ def main(cfg: DictConfig):
             no_labels=cfg.data.no_labels,
             data_fraction=cfg.data.fraction,
         )
+        # --- Dyplom (18.11.2026): zagniezdzone podzbiory do badania ilosci danych treningowych ---
+        # data.subset_file: JSON z jedna, stala permutacja indeksow calego zbioru treningowego,
+        # data.subset_size: n -> trening na n PIERWSZYCH indeksach tej permutacji (13k c 26k c 52k c calosc)
+        subset_file = omegaconf_select(cfg, "data.subset_file", None)
+        if subset_file:
+            import json
+            from torch.utils.data import Subset
+
+            with open(subset_file, encoding="utf-8") as f:
+                order = json.load(f)["order"]
+            assert len(order) == len(train_dataset), (
+                f"permutacja ma {len(order)} indeksow, a zbior {len(train_dataset)}"
+            )
+            n_subset = int(omegaconf_select(cfg, "data.subset_size", len(order)))
+            train_dataset = Subset(train_dataset, sorted(order[:n_subset]))
+            print(f"[SUBSET] trening na {n_subset} / {len(order)} obrazach ({subset_file})")
+
         train_loader = prepare_dataloader(
             train_dataset, batch_size=cfg.optimizer.batch_size, num_workers=cfg.data.num_workers
         )

@@ -49,12 +49,25 @@ def dataset_with_index(DatasetClass: Type[Dataset]) -> Type[Dataset]:
         Type[Dataset]: dataset with index.
     """
 
-    class DatasetWithIndex(DatasetClass):
-        def __getitem__(self, index):
-            data = super().__getitem__(index)
-            return (index, *data)
+    # Dyplom (19.11.2026): klasa tworzona na poziomie modulu (a nie lokalnie w funkcji), aby dala sie
+    # zapiklowac - na Windows procesy DataLoadera sa uruchamiane metoda "spawn" i dostaja dataset przez pickle.
+    name = f"{DatasetClass.__name__}WithIndex"
+    cls = globals().get(name)
+    if cls is None:
+        cls = type(name, (_IndexMixin, DatasetClass), {"__module__": __name__, "__qualname__": name})
+        globals()[name] = cls
+    return cls
 
-    return DatasetWithIndex
+
+class _IndexMixin:
+    def __getitem__(self, index):
+        data = super().__getitem__(index)
+        return (index, *data)
+
+
+# rejestracja przy imporcie modulu -> procesy potomne (spawn) znajda te klasy po nazwie
+for _cls in (STL10, ImageFolder, torchvision.datasets.CIFAR10, torchvision.datasets.CIFAR100):
+    dataset_with_index(_cls)
 
 
 class CustomDatasetWithoutLabels(Dataset):
@@ -392,5 +405,7 @@ def prepare_dataloader(
         num_workers=num_workers,
         pin_memory=True,
         drop_last=True,
+        # Dyplom: na Windows (spawn) procesy wczytujace nie sa tworzone od nowa w kazdej epoce
+        persistent_workers=num_workers > 0,
     )
     return train_loader

@@ -141,6 +141,7 @@ class Checkpointer(Callback):
             epoch = trainer.current_epoch  # type: ignore
             ckpt = self.path / self.ckpt_placeholder.format(epoch)
             trainer.save_checkpoint(ckpt)
+            self.last_saved_step = trainer.global_step
 
             if (
                 trainer.is_global_zero
@@ -172,4 +173,11 @@ class Checkpointer(Callback):
 
         epoch = trainer.current_epoch  # type: ignore
         if epoch % self.frequency == 0:
+            self.save(trainer)
+
+    def on_train_end(self, trainer: pl.Trainer, _):
+        """Dyplom (20.11.2026): zapis koncowego stanu, jesli ostatnia epoka nie zostala juz zapisana."""
+        if not getattr(self, "path", None):
+            return
+        if getattr(self, "last_saved_step", None) != trainer.global_step:
             self.save(trainer)

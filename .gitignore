@@ -360,4 +360,22 @@ project/models_out/
 *.npy
 *.tar.gz
 # nie potrzebne na repo
-.torch_cache
+.torch_cache/
+
+# ---------------------------------------------------------------------------
+# Czyste repo: biblioteka (project/src), konfiguracje i testy.
+# Skrypty orkiestrujące eksperymenty pracy dyplomowej zostają lokalnie.
+# ---------------------------------------------------------------------------
+project/run_*.py
+project/plots_*.py
+project/check_linear_probe.py
+# notatniki z analizą wyników (szablony w project/notebooks/templates/ zostają)
+project/notebooks/*.ipynb
+# robocze konfiguracje testowe (smoke test, próby)
+project/configs/**/*smoke*.yaml
+project/configs/**/*TEST*.yaml
+
+# trening na Colabie, kopie zapasowe, materiały do pracy (PDF, literatura)
+colab_stl/
+kopia_przed_zmianami*/
+literature/
